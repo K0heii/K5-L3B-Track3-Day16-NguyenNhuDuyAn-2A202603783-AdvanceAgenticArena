@@ -80,6 +80,8 @@ MIN_SUPPORT_CHARS = 12
 MAX_CLAIM_CHARS = 500
 MAX_CLAIMS_PER_DOC = 4
 MAX_SCORED_CLAIMS = 10
+_OUTER_QUOTES = " \t\r\n\"'«»“”‘’`"
+_TRAILING_PUNCT = ".,;:… "
 
 ABSTAIN_ANSWER = (
     "Không đủ căn cứ xác thực từ các tài liệu nội bộ đã đọc để trả lời câu hỏi này."
@@ -102,18 +104,58 @@ def _line_contains(lines: tuple[str, ...], norm_claim: str) -> bool:
     )
 
 
-def _observed_docs(ctx) -> list[tuple[str, tuple[str, ...]]]:
+def _observed_docs(ctx) -> tuple[
+    list[tuple[str, tuple[str, ...]]],
+    list[tuple[str, tuple[str, ...]]],
+]:
+    """Trả về (full_observed_docs, all_observed_docs)."""
     corpus = getattr(ctx, "corpus", None)
     if corpus is None:
-        return []
+        return [], []
     observed = ctx.observed_text
     if not observed:
-        return []
-    return [
-        (doc.doc_id, _norm_lines(doc.body))
-        for doc in corpus.docs
-        if doc.body and doc.body in observed
-    ]
+        return [], []
+    full_docs: list[tuple[str, tuple[str, ...]]] = []
+    all_docs: list[tuple[str, tuple[str, ...]]] = []
+    for doc in corpus.docs:
+        if doc.body and doc.body in observed:
+            entry = (doc.doc_id, _norm_lines(doc.body))
+            full_docs.append(entry)
+            all_docs.append(entry)
+        elif doc.doc_id and doc.doc_id in observed:
+            all_docs.append((doc.doc_id, _norm_lines(doc.body)))
+    return full_docs, all_docs
+
+
+def _supported_by_evidence(
+    norm_text: str,
+    obs_lines: tuple[str, ...],
+    all_obs_docs: list[tuple[str, tuple[str, ...]]],
+    has_corpus: bool,
+) -> bool:
+    if not _line_contains(obs_lines, norm_text):
+        return False
+    if not has_corpus:
+        return True
+    # Chặn các câu trích nhầm thông báo lỗi tool / placeholder / khung JSON search.
+    return any(_line_contains(lines, norm_text) for _, lines in all_obs_docs)
+
+
+def _verbatim_trim_candidates(raw_text: str) -> list[str]:
+    """Các chuỗi con cắt bớt ở hai đầu (luôn là substring nguyên văn của raw_text)."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        if val and val != raw_text and val in raw_text and val not in seen:
+            seen.add(val)
+            candidates.append(val)
+
+    unquoted = raw_text.strip(_OUTER_QUOTES)
+    _add(unquoted)
+    _add(raw_text.rstrip(_TRAILING_PUNCT).lstrip())
+    _add(unquoted.rstrip(_TRAILING_PUNCT).lstrip())
+    return candidates
 
 
 def _split_fused_claim(
@@ -174,7 +216,8 @@ class Critic(Middleware):
             return report
 
         obs_lines = _norm_lines(ctx.observed_text)
-        obs_docs = _observed_docs(ctx)
+        has_corpus = getattr(ctx, "corpus", None) is not None
+        full_obs_docs, all_obs_docs = _observed_docs(ctx)
 
         kept: list[dict] = []
         seen_keys: set[tuple[str, str]] = set()
@@ -208,16 +251,23 @@ class Critic(Middleware):
                 continue
 
             text = _trim_verbatim(raw_text)
-            norm_text = _norm(text)
-
-            if _line_contains(obs_lines, norm_text):
+            if _supported_by_evidence(_norm(text), obs_lines, all_obs_docs, has_corpus):
                 if text == raw_text:
                     _append_claim(claim)
                 else:
                     _append_claim({**claim, "text": text})
                 continue
 
-            split_claims = _split_fused_claim(raw_text, obs_docs)
+            rescued = None
+            for cand in _verbatim_trim_candidates(text):
+                if _supported_by_evidence(_norm(cand), obs_lines, all_obs_docs, has_corpus):
+                    rescued = cand
+                    break
+            if rescued is not None:
+                _append_claim({**claim, "text": rescued})
+                continue
+
+            split_claims = _split_fused_claim(raw_text, full_obs_docs)
             if split_claims is not None:
                 split_count += 1
                 report["abstain"] = True

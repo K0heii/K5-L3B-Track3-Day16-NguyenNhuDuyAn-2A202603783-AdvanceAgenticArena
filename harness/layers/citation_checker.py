@@ -66,6 +66,8 @@ from harness.middleware import Middleware
 
 _WS_RE = re.compile(r"\s+")
 MIN_SUPPORT_CHARS = 12
+_OUTER_QUOTES = " \t\r\n\"'«»“”‘’`"
+_TRAILING_PUNCT = ".,;:… "
 
 
 def _norm(text: str) -> str:
@@ -82,6 +84,39 @@ def _line_contains(lines: tuple[str, ...], norm_claim: str) -> bool:
     return len(norm_claim) >= MIN_SUPPORT_CHARS and any(
         norm_claim in line for line in lines
     )
+
+
+def _verbatim_trim_candidates(raw_text: str) -> list[str]:
+    """Các chuỗi con cắt bớt ở hai đầu (luôn là substring nguyên văn của raw_text)."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        if val and val != raw_text and val in raw_text and val not in seen:
+            seen.add(val)
+            candidates.append(val)
+
+    unquoted = raw_text.strip(_OUTER_QUOTES)
+    _add(unquoted)
+    _add(raw_text.rstrip(_TRAILING_PUNCT).lstrip())
+    _add(unquoted.rstrip(_TRAILING_PUNCT).lstrip())
+    return candidates
+
+
+def _find_matching_doc(
+    norm_text: str,
+    full_observed: list[tuple[str, tuple[str, ...]]],
+    partial_observed: list[tuple[str, tuple[str, ...]]],
+    obs_lines: tuple[str, ...],
+) -> str | None:
+    for cand_id, cand_lines in full_observed:
+        if _line_contains(cand_lines, norm_text):
+            return cand_id
+    if _line_contains(obs_lines, norm_text):
+        for cand_id, cand_lines in partial_observed:
+            if _line_contains(cand_lines, norm_text):
+                return cand_id
+    return None
 
 
 class CitationChecker(Middleware):
@@ -139,22 +174,25 @@ class CitationChecker(Middleware):
                 updated.append(claim)
                 continue
 
-            target_id: str | None = None
-            for cand_id, cand_lines in full_observed:
-                if _line_contains(cand_lines, norm_text):
-                    target_id = cand_id
-                    break
+            target_id = _find_matching_doc(
+                norm_text, full_observed, partial_observed, obs_lines
+            )
+            matched_text = raw_text
 
-            if target_id is None and _line_contains(obs_lines, norm_text):
-                for cand_id, cand_lines in partial_observed:
-                    if _line_contains(cand_lines, norm_text):
-                        target_id = cand_id
+            if target_id is None:
+                for trimmed in _verbatim_trim_candidates(raw_text):
+                    cand_target = _find_matching_doc(
+                        _norm(trimmed), full_observed, partial_observed, obs_lines
+                    )
+                    if cand_target is not None:
+                        target_id = cand_target
+                        matched_text = trimmed
                         break
 
             if target_id is not None:
                 if target_id != doc_id:
                     reattributed += 1
-                updated.append({**claim, "doc_id": target_id})
+                updated.append({**claim, "text": matched_text, "doc_id": target_id})
             else:
                 updated.append(claim)
 
